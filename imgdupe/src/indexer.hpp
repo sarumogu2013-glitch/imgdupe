@@ -31,6 +31,8 @@ struct IndexOptions {
     std::atomic<bool>* preempt = nullptr;
     // 見つからなくなった画像を移す保管の DB（空なら、今までどおり消す）と、CLIP のベクトルのファイル（保管へ写す）
     std::string archiveFile, vectorFile;
+    // 処理の手加減（あれば、動かしている途中でスレッドの数・GPU の休みを変えられる。analyzer.hpp）
+    const Throttle* throttle = nullptr;
 };
 
 struct IndexCallbacks {

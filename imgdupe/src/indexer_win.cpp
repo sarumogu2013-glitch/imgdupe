@@ -102,6 +102,8 @@ struct Resident {
     std::wstring waitReason;                   // 止めている理由（m で守る）
     std::wstring taggerDevice;                 // タガーを動かしている所（GPU / CPU。m で守る）
     std::atomic<int> load{kLoadLight};         // 負荷（imgdupe.ini の indexerLoad。回のはじめに読む）
+    Throttle throttle;                         // 手加減（回の途中でも、操作中かどうかで 1 秒ごとに変える）
+    std::atomic<int> throttleState{-1};        // 今の手加減（0 全力・1 操作中。ログに変わり目を残すため）
 
     // タスクトレイのアイコンをクリックした時の状況の窓
     HWND popup = nullptr;
@@ -147,16 +149,56 @@ std::wstring busyReason() {
     return L"";
 }
 
-bool userIdle() {
-    LASTINPUTINFO li{sizeof(li)};
-    return GetLastInputInfo(&li) && GetTickCount() - li.dwTime > kIdleMs;
+// 動画の再生中など、どれかのソフトが「画面を消さないで」と Windows に頼んでいるか
+// （YouTube などを見ている間は操作が無いが、離れているわけではない。全力にすると動画が引っかかる）
+bool displayRequired() {
+    // powrprof.dll の CallNtPowerInformation(SystemExecutionState = 16)。その場で読み込む（無ければ「頼んでいない」として扱う）
+    using Fn = LONG(WINAPI*)(int, PVOID, ULONG, PVOID, ULONG);
+    static const Fn fn = [] {
+        HMODULE dll = LoadLibraryW(L"powrprof.dll");
+        return dll ? reinterpret_cast<Fn>(reinterpret_cast<void*>(GetProcAddress(dll, "CallNtPowerInformation"))) : nullptr;
+    }();
+    ULONG state = 0;
+    if (!fn || fn(16, nullptr, 0, &state, sizeof(state)) != 0) return false;
+    return (state & ES_DISPLAY_REQUIRED) != 0;
 }
 
-// 処理に使うスレッドの数（0 = 全部のコア）。控えめ: 操作中は 1、そこそこ: 操作中はコアの半分、しっかり: いつも全部
+// PC から離れている（60 秒操作が無く、動画なども再生していない）
+bool userIdle() {
+    LASTINPUTINFO li{sizeof(li)};
+    return GetLastInputInfo(&li) && GetTickCount() - li.dwTime > kIdleMs && !displayRequired();
+}
+
+// AI の部品を CPU で動かす時のスレッドの数（0 = 全部のコア。読み込む時に決まる）
 unsigned threadsForLoad() {
     if (g->load >= kLoadHeavy || userIdle()) return 0;
     if (g->load == kLoadMedium) return std::max(1u, std::thread::hardware_concurrency() / 2);
     return 1;
+}
+
+// 手加減を今の様子に合わせる（解析の回の途中でも 1 秒ごとに呼ぶ）。
+// しっかり・離れている時: 全力。そこそこで操作中: スレッドは半分、GPU は半分の時間だけ。控えめで操作中: 1 スレッド、GPU は休む
+void updateThrottle() {
+    const bool full = g->load >= kLoadHeavy || userIdle();
+    Throttle& t = g->throttle;
+    if (full) {
+        t.cpuPermille = 1000;
+        t.gpuRestPercent = 0;
+        t.gpuHold = false;
+    } else if (g->load == kLoadMedium) {
+        t.cpuPermille = 500;
+        t.gpuRestPercent = 100;
+        t.gpuHold = false;
+    } else {
+        t.cpuPermille = 1;  // どんなに小さくても 1 スレッドは動く
+        t.gpuRestPercent = 0;
+        t.gpuHold = true;
+    }
+    const int state = full ? 0 : 1;
+    if (g->throttleState.exchange(state) != state && g->running)
+        logs::info(full ? "手加減をやめる（離れている・しっかり）: 全部のコアと GPU を使う"
+                        : g->load == kLoadMedium ? "手加減する（操作中・動画の再生中）: スレッドは半分、GPU は半分の時間だけ"
+                                                 : "手加減する（操作中・動画の再生中）: 1 スレッド、GPU は休む");
 }
 
 // プロセスの優先度。控えめ: CPU・ディスク・メモリの優先度をまとめて下げる（バックグラウンドモード）、
@@ -285,7 +327,10 @@ void runOnce(const std::vector<std::wstring>& roots, bool full) {
     opt.vectorFile = narrow(clip::vectorPath(g->dataDir));
     g->load = loadLevel(g->dataDir);
     applyProcessPriority(g->load);
-    opt.threads = threadsForLoad();
+    // スレッドは全部のコアの分を用意して、手加減（throttle）で動かす数を変える（回の始めに決めると、途中で使い始めても全力のままだった）
+    opt.threads = 0;
+    updateThrottle();
+    opt.throttle = &g->throttle;
     try {
         Db db;
         if (db.open(opt.dbFile)) imgwin::setScanExcludes(customVfolderRoots(db));
@@ -392,6 +437,7 @@ void runOnce(const std::vector<std::wstring>& roots, bool full) {
                 } catch (const std::exception&) {
                 }
             }
+            updateThrottle();  // 操作を始めた・離れたら、1 秒以内に手加減を変える
             if (!g->cancelRun && (g->paused || g->quit || !busyReason().empty())) {
                 logs::info(std::string("処理を止める: ") + (g->quit ? "終了の指示" : g->paused ? "一時停止" : narrow(busyReason())));
                 g->cancelRun = true;
@@ -1514,9 +1560,9 @@ void setLoadLevel(const std::wstring& dataDir, int level) {
 
 const wchar_t* loadLevelName(int level) {
     switch (level) {
-        case kLoadMedium: return L"そこそこ（操作中もコアの半分を使う）";
-        case kLoadHeavy: return L"しっかり（ゲーム並み。いつも全部のコア。全画面・バッテリーでも止めない）";
-        default: return L"控えめ（操作中は 1 スレッドだけ）";
+        case kLoadMedium: return L"そこそこ（操作中・動画の再生中はコアの半分、GPU は半分の時間だけ）";
+        case kLoadHeavy: return L"しっかり（ゲーム並み。いつも全部のコアと GPU。全画面・バッテリーでも止めない）";
+        default: return L"控えめ（操作中・動画の再生中は 1 スレッドだけ、GPU は休む）";
     }
 }
 

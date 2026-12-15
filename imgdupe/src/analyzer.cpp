@@ -11,12 +11,24 @@ namespace imgdupe {
 
 namespace {
 
+// 手加減: n 個のうち index 番目のスレッドが、今は休む番か（割合が下がったら、番号の大きいスレッドから休む）
+bool resting(const Throttle* th, unsigned index, unsigned n) {
+    if (!th) return false;
+    const unsigned allowed = std::max(1u, static_cast<unsigned>(static_cast<uint64_t>(n) * th->cpuPermille.load() / 1000));
+    return index >= allowed;
+}
+// 休む番の間は待つ（止める指示が来た・仕事が残っていなければ抜ける。抜けないと、休んでいるスレッドを待って回が終わらない）
+void waitTurn(const Throttle* th, unsigned index, unsigned n, const std::atomic<bool>& cancel, const std::atomic<size_t>& next, size_t total) {
+    while (!cancel && next.load() < total && resting(th, index, n)) std::this_thread::sleep_for(std::chrono::milliseconds(200));
+}
+
 // 前処理と推論を分けた解析器: 前処理のスレッドが読んだ順に待ち行列に入れ、推論のスレッドが batchSize 枚ずつ取り出して続けて流す。
 // burst があれば、待ち行列に burst 枚たまってから流し始め、たまっている間は続けて流す（前処理が遅い時に、GPU が
 // 数枚ごとに動いたり止まったりを繰り返さず、まとめて動いてしばらく休むようにする）。
 // 待ち行列は batchSize の 3 倍（burst があればその 2 倍）まで（前処理だけが先に進んでメモリを使い切らないように）
 void runBatched(Analyzer& analyzer, const std::vector<AnalyzerInput>& inputs, std::vector<AnalyzerOutput>& outputs,
-                std::vector<uint8_t>& finished, unsigned threads, const std::atomic<bool>& cancel, Progress* progress, size_t burst) {
+                std::vector<uint8_t>& finished, unsigned threads, const std::atomic<bool>& cancel, Progress* progress, size_t burst,
+                const Throttle* throttle) {
     const size_t batch = std::max<size_t>(1, analyzer.batchSize()), start = std::max(batch, burst);
     const size_t limit = std::max(batch * 3, burst * 2);
     bool flowing = false;  // 流している途中（batch 枚あれば続ける）
@@ -25,9 +37,11 @@ void runBatched(Analyzer& analyzer, const std::vector<AnalyzerInput>& inputs, st
     std::deque<std::pair<size_t, std::shared_ptr<void>>> ready;
     size_t producing = 0;  // 動いている前処理のスレッド
     std::atomic<size_t> next{0};
-    auto producer = [&] {
+    const unsigned n = static_cast<unsigned>(std::max<size_t>(1, std::min<size_t>(threads, inputs.size())));
+    auto producer = [&](unsigned index) {
         analyzer.threadBegin();
         for (;;) {
+            waitTurn(throttle, index, n, cancel, next, inputs.size());
             if (cancel) break;
             const size_t i = next.fetch_add(1);
             if (i >= inputs.size()) break;
@@ -49,10 +63,9 @@ void runBatched(Analyzer& analyzer, const std::vector<AnalyzerInput>& inputs, st
         --producing;
         readyCv.notify_one();
     };
-    const unsigned n = static_cast<unsigned>(std::max<size_t>(1, std::min<size_t>(threads, inputs.size())));
     producing = n;
     std::vector<std::thread> pool;
-    for (unsigned t = 0; t < n; ++t) pool.emplace_back(producer);
+    for (unsigned t = 0; t < n; ++t) pool.emplace_back(producer, t);
     // 推論（このスレッド）: batchSize 枚そろうか、前処理が全部終わったら流す
     std::vector<size_t> idx;
     std::vector<std::shared_ptr<void>> items;
@@ -77,8 +90,20 @@ void runBatched(Analyzer& analyzer, const std::vector<AnalyzerInput>& inputs, st
             if (idx.empty() && producing == 0) break;
         }
         if (idx.empty()) continue;
+        // 手加減: 止めておく間は流さない（前処理は待ち行列がいっぱいになった所で止まる）
+        while (throttle && throttle->gpuHold && !cancel) std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        if (cancel) break;
         outs.assign(idx.size(), AnalyzerOutput{});
+        const auto t0 = std::chrono::steady_clock::now();
         analyzer.inferBatch(items, outs);
+        if (throttle) {
+            // かかった時間に合わせて休む（ほかのソフトが GPU を使える間を作る）。長くても 3 秒、止める指示は少しずつ見る
+            const unsigned rest = throttle->gpuRestPercent.load();
+            const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+            long long left = std::min<long long>(3000, took * rest / 100);
+            for (; left > 0 && !cancel && throttle->gpuRestPercent.load(); left -= 100)
+                std::this_thread::sleep_for(std::chrono::milliseconds(std::min<long long>(100, left)));
+        }
         for (size_t k = 0; k < idx.size(); ++k) {
             outputs[idx[k]] = std::move(outs[k]);
             finished[idx[k]] = 1;
@@ -94,11 +119,14 @@ void runBatched(Analyzer& analyzer, const std::vector<AnalyzerInput>& inputs, st
 
 // 1 枚ずつ（前処理と推論を分けない解析器）
 void runEach(Analyzer& analyzer, const std::vector<AnalyzerInput>& inputs, std::vector<AnalyzerOutput>& outputs,
-             std::vector<uint8_t>& finished, unsigned threads, const std::atomic<bool>& cancel, Progress* progress) {
+             std::vector<uint8_t>& finished, unsigned threads, const std::atomic<bool>& cancel, Progress* progress,
+             const Throttle* throttle) {
     std::atomic<size_t> next{0};
-    auto worker = [&] {
+    const unsigned n = static_cast<unsigned>(std::max<size_t>(1, std::min<size_t>(threads, inputs.size())));
+    auto worker = [&](unsigned index) {
         analyzer.threadBegin();
         for (;;) {
+            waitTurn(throttle, index, n, cancel, next, inputs.size());
             if (cancel) break;
             const size_t i = next.fetch_add(1);
             if (i >= inputs.size()) break;
@@ -108,17 +136,17 @@ void runEach(Analyzer& analyzer, const std::vector<AnalyzerInput>& inputs, std::
         }
         analyzer.threadEnd();
     };
-    const unsigned n = static_cast<unsigned>(std::min<size_t>(threads, inputs.size()));
     std::vector<std::thread> pool;
-    for (unsigned t = 1; t < n; ++t) pool.emplace_back(worker);
-    worker();
+    for (unsigned t = 1; t < n; ++t) pool.emplace_back(worker, t);
+    worker(0);
     for (auto& t : pool) t.join();
 }
 
 }  // namespace
 
 StageReport runStage(Db& db, Analyzer& analyzer, unsigned threads, const std::atomic<bool>& cancel, Progress* progress,
-                     size_t batch, const std::vector<int64_t>* within, const std::atomic<bool>* yield, size_t burst) {
+                     size_t batch, const std::vector<int64_t>* within, const std::atomic<bool>* yield, size_t burst,
+                     const Throttle* throttle) {
     StageReport rep;
     const std::string name = analyzer.stageName();
     const int version = analyzer.version();
@@ -153,8 +181,8 @@ StageReport runStage(Db& db, Analyzer& analyzer, unsigned threads, const std::at
         }
         std::vector<AnalyzerOutput> outputs(ids.size());
         std::vector<uint8_t> finished(ids.size(), 0);
-        if (analyzer.batchSize()) runBatched(analyzer, inputs, outputs, finished, threads, cancel, progress, burst);
-        else runEach(analyzer, inputs, outputs, finished, threads, cancel, progress);
+        if (analyzer.batchSize()) runBatched(analyzer, inputs, outputs, finished, threads, cancel, progress, burst, throttle);
+        else runEach(analyzer, inputs, outputs, finished, threads, cancel, progress, throttle);
 
         db.begin();
         try {

@@ -3573,6 +3573,58 @@ static void testTagSummary() {
     CHECK(aiTagSource("tagger") && aiTagSource("clip") && aiTagSource("dict") && aiTagSource("reference") && !aiTagSource("folder"));
 }
 
+// 処理の手加減: 止めておく間は推論を流さず、戻すと最後まで進む。スレッドの割合を下げても全部処理する
+static void testThrottle() {
+    struct Fake : Analyzer {
+        std::atomic<int> inferred{0};
+        std::string stageName() const override { return "fake_gpu"; }
+        int version() const override { return 1; }
+        AnalyzerOutput analyze(const AnalyzerInput&) override { return {}; }
+        size_t batchSize() const override { return 4; }
+        std::shared_ptr<void> prepare(const AnalyzerInput&) override { return std::make_shared<int>(1); }
+        void inferBatch(const std::vector<std::shared_ptr<void>>& prepared, std::vector<AnalyzerOutput>& outs) override {
+            for (auto& o : outs) o.ok = true;
+            inferred += static_cast<int>(prepared.size());
+        }
+    };
+    const fs::path dir = fs::temp_directory_path() / "imgdupe-throttle-test";
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    Db db;
+    CHECK(db.open((dir / "t.db").string()));
+    std::vector<ScannedFile> files;
+    for (int i = 1; i <= 20; ++i) files.push_back({"C:\\t\\" + std::to_string(i) + ".jpg", 1, static_cast<uint64_t>(i)});
+    upsertScanned(db, files);
+    Fake fake;
+    Throttle th;
+    th.gpuHold = true;
+    th.cpuPermille = 1;  // 1 スレッドだけ
+    std::atomic<bool> cancel{false};
+    StageReport rep;
+    std::thread run([&] { rep = runStage(db, fake, 4, cancel, nullptr, 256, nullptr, nullptr, 0, &th); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    CHECK(fake.inferred == 0);  // 止めている間は流れない
+    th.gpuHold = false;
+    th.gpuRestPercent = 100;
+    run.join();
+    CHECK(fake.inferred == 20 && rep.processed == 20 && rep.failed == 0 && !rep.cancelled);
+    // 止めている間でも、止める指示（cancel）で抜ける
+    Fake again;
+    Throttle hold;
+    hold.gpuHold = true;
+    std::atomic<bool> stop{false};
+    {
+        Db db2;
+        CHECK(db2.open((dir / "t2.db").string()));
+        upsertScanned(db2, files);
+        std::thread run2([&] { rep = runStage(db2, again, 4, stop, nullptr, 256, nullptr, nullptr, 0, &hold); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        stop = true;
+        run2.join();
+        CHECK(again.inferred == 0);
+    }
+}
+
 static void testLogs() {
     const std::string line = logs::formatLine(0, "解析", logs::Level::Warn, "a\nb");
     CHECK(line.find("[解析] 注意: a b") != std::string::npos && line.size() >= 2 && line.substr(line.size() - 2) == "\r\n");
@@ -3699,6 +3751,7 @@ int main() {
     testPathInfer();
     testTagStore();
     testTagSummary();
+    testThrottle();
     testTagNames();
     testClusterResults();
     testExifOrientation();

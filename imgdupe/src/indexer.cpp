@@ -209,7 +209,7 @@ Outcome runOne(Db& db, RunState& s, IndexPhase phase, Analyzer& a, const std::ve
     // 1 スレッドだけの時（控えめで操作中）は前処理が遅く、GPU が数枚ごとに動いたり止まったりする。
     // まとめた数の 4 倍たまってから続けて流し、その間は休ませる（細かく波打つと、グラフィックカードから音が出やすい）
     const size_t burst = threads <= 1 && a.batchSize() ? a.batchSize() * 4 : 0;
-    const StageReport sr = runStage(db, a, threads, s.cancel, &prog, 256, within, s.opt.preempt, burst);
+    const StageReport sr = runStage(db, a, threads, s.cancel, &prog, 256, within, s.opt.preempt, burst, s.opt.throttle);
     logStage(phase, sr, prog.total, secondsSince(t0));
     counter += countFailed ? sr.processed : sr.processed - sr.failed;
     rep.failed += sr.failed;

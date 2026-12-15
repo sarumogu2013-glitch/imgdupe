@@ -63,6 +63,13 @@ public:
     virtual void inferBatch(const std::vector<std::shared_ptr<void>>& /*prepared*/, std::vector<AnalyzerOutput>& /*outs*/) {}
 };
 
+// 処理の手加減（動かしている途中で変えられる。常駐解析が、操作中かどうかを見て 1 秒ごとに書き換える）
+struct Throttle {
+    std::atomic<unsigned> cpuPermille{1000};   // スレッドのうち動かす割合（千分率。どんなに小さくても 1 つは動かす）
+    std::atomic<bool> gpuHold{false};          // まとめて推論する解析器（GPU）を止めておく
+    std::atomic<unsigned> gpuRestPercent{0};   // 推論 1 回ごとに、かかった時間のこの割合だけ休む（100 なら半分の時間だけ動く）
+};
+
 struct StageReport {
     size_t processed = 0;
     size_t failed = 0;
@@ -76,6 +83,6 @@ struct StageReport {
 // burst: まとめて推論する解析器で、前処理がこれだけたまってから続けて流す（0 = batchSize 枚ずつすぐ）
 StageReport runStage(Db& db, Analyzer& analyzer, unsigned threads, const std::atomic<bool>& cancel,
                      Progress* progress = nullptr, size_t batch = 256, const std::vector<int64_t>* within = nullptr,
-                     const std::atomic<bool>* yield = nullptr, size_t burst = 0);
+                     const std::atomic<bool>* yield = nullptr, size_t burst = 0, const Throttle* throttle = nullptr);
 
 }  // namespace imgdupe
