@@ -515,4 +515,102 @@ size_t moveRootPaths(Db& db, const std::string& oldRoot, const std::string& newR
     return n;
 }
 
+namespace {
+
+// path が root の中か（大文字小文字は見ない。updateOffline の COLLATE NOCASE と同じ、英字だけ）
+bool underRootNoCase(const std::string& path, const std::string& root) {
+    if (path.size() <= root.size()) return false;
+    for (size_t i = 0; i < root.size(); ++i) {
+        const char a = path[i] == '/' ? '\\' : path[i], b = root[i] == '/' ? '\\' : root[i];
+        if (std::tolower(static_cast<unsigned char>(a)) != std::tolower(static_cast<unsigned char>(b))) return false;
+    }
+    const char last = root.empty() ? '/' : root.back();
+    return last == '/' || last == '\\' || path[root.size()] == '/' || path[root.size()] == '\\';
+}
+
+}  // namespace
+
+size_t moveImagePaths(Db& db, const std::vector<std::pair<std::string, std::string>>& moves, const std::vector<std::string>& roots) {
+    auto trim = [](std::string s) {
+        while (s.size() > 1 && (s.back() == '\\' || s.back() == '/')) s.pop_back();
+        return s;
+    };
+    auto withSep = [](std::string s, char sep) {
+        for (char& c : s)
+            if (c == '\\' || c == '/') c = sep;
+        return s;
+    };
+    // 書き換える行（古いパス → 新しいパス）。DB のパスは \ と / のどちらの書き方もあり得るので、両方で探す。
+    // 新しいパスは、見つかった行と同じ区切りで書く
+    struct Row {
+        int64_t id;
+        std::string path, to;
+    };
+    std::vector<Row> rows;
+    {
+        Stmt one(db.handle(), "SELECT id, path FROM images WHERE path=?");
+        Stmt under(db.handle(), "SELECT id, path FROM images WHERE path >= ? AND path < ?");  // 動かしたフォルダの中
+        std::unordered_set<int64_t> seen;
+        for (const auto& [rawFrom, rawTo] : moves) {
+            const std::string from0 = trim(rawFrom), to0 = trim(rawTo);
+            if (from0.empty() || to0.empty() || from0 == to0) continue;
+            for (const char sep : {'\\', '/'}) {
+                const std::string from = withSep(from0, sep), to = withSep(to0, sep);
+                one.bind(1, from);
+                while (one.step())
+                    if (seen.insert(one.i64(0)).second) rows.push_back({one.i64(0), one.text(1), to});
+                one.reset();
+                under.bind(1, from + sep).bind(2, from + sep + "\xff");
+                while (under.step()) {
+                    std::string p = under.text(1);
+                    if (seen.insert(under.i64(0)).second) rows.push_back({under.i64(0), p, to + p.substr(from.size())});
+                }
+                under.reset();
+            }
+        }
+    }
+    if (rows.empty()) return 0;
+    size_t n = 0;
+    db.begin();
+    try {
+        Stmt find(db.handle(), "SELECT id FROM images WHERE path=? AND id<>?");
+        Stmt del(db.handle(), "DELETE FROM images WHERE id=?");
+        Stmt upd(db.handle(), "UPDATE images SET path=?, drive=? WHERE id=?");
+        Stmt off(db.handle(), "UPDATE images SET offline=? WHERE id=? AND offline<>?");
+        for (const Row& r : rows) {
+            find.bind(1, r.to).bind(2, r.id);
+            if (find.step()) {
+                // 移動先に別の画像の行が既にある（常駐解析が先に見つけて登録した）: 手動の確定をこちらへ移して、その行を消す。
+                // こちらの行（タグ・段階・CLIP のある古い行）を残すので、解析はやり直さない
+                const int64_t other = find.i64(0);
+                find.reset();
+                copyManualTags(db, other, r.id);
+                del.bind(1, other);
+                del.step();
+                del.reset();
+            } else {
+                find.reset();
+            }
+            upd.bind(1, r.to).bind(2, driveOf(r.to)).bind(3, r.id);
+            upd.step();
+            upd.reset();
+            if (!roots.empty()) {
+                // 監視フォルダの外へ出したものは休止中（結果に出さない）、中へ入れたものは戻す
+                bool inside = false;
+                for (const auto& root : roots) inside = inside || underRootNoCase(r.to, trim(root));
+                const int64_t v = inside ? 0 : 1;
+                off.bind(1, v).bind(2, r.id).bind(3, v);
+                off.step();
+                off.reset();
+            }
+            ++n;
+        }
+        db.commit();
+    } catch (...) {
+        db.rollback();
+        throw;
+    }
+    return n;
+}
+
 }  // namespace imgdupe

@@ -361,6 +361,9 @@ struct ExplorerApp : ExplorerHost {
     void ExplorerTagEditChanged(bool on) override;
     void ExplorerRequestSummary(int kind, unsigned token, const std::vector<std::wstring>& paths, bool edit) override;
     void ExplorerDeleted(const std::vector<std::wstring>& paths) override;
+    void ExplorerMoved(const std::vector<std::pair<std::wstring, std::wstring>>& moves) override;
+    bool ExplorerUnderRoot(const std::wstring& path) override;
+    std::wstring ExplorerPickFolder(const std::wstring& title, const std::wstring& start) override;
     void ExplorerSearchTags(const std::vector<std::wstring>& tags) override;
     void ExplorerFindSimilarAi(const std::wstring& path) override;
     void ExplorerRelookup(const std::wstring& path) override;
@@ -798,15 +801,20 @@ void reportAddFolders(const std::vector<std::pair<std::wstring, AddFolderResult>
         logBox(app.hwnd, (msg + L"\n（まとめても、中の画像の解析の結果はそのまま使います）").c_str(), L"監視フォルダ", MB_ICONINFORMATION);
 }
 
-std::vector<std::wstring> pickFolders(const wchar_t* title) {
+// フォルダを選ぶ窓（multi なら、いくつも選べる）。start: 初めに開く場所（空なら前に開いた場所）
+std::vector<std::wstring> pickFolders(const wchar_t* title, const std::wstring& start = std::wstring(), bool multi = true) {
     std::vector<std::wstring> out;
     Com<IFileOpenDialog> dlg;
     if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(dlg.put()))))
         return out;
     DWORD opt = 0;
     dlg->GetOptions(&opt);
-    dlg->SetOptions(opt | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_ALLOWMULTISELECT);
+    dlg->SetOptions(opt | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | (multi ? DWORD(FOS_ALLOWMULTISELECT) : DWORD(0)));
     dlg->SetTitle(title);
+    if (!start.empty()) {
+        Com<IShellItem> folder;
+        if (SUCCEEDED(SHCreateItemFromParsingName(start.c_str(), nullptr, IID_PPV_ARGS(folder.put())))) dlg->SetFolder(folder.get());
+    }
     if (FAILED(dlg->Show(app.hwnd))) return out;
     Com<IShellItemArray> items;
     if (FAILED(dlg->GetResults(items.put()))) return out;
@@ -7875,6 +7883,8 @@ const wchar_t* commandHelp(int id) {
         case CMD_SETTINGS: return L"AI 解析・処理の負荷・タグの表示などの設定を変えます";
         case CMD_CLEANUP: return L"監視フォルダを全部調べ直して、DB を今のファイルに合わせます（消えた画像は退避、動かした画像は引き継ぎ、新しい画像は登録）";
         case CMD_DELETE: return L"選んでいるファイル・フォルダをごみ箱に移します（確かめてから。Delete キーでも）";
+        case CMD_MOVE_TO: return L"選んでいるファイル・フォルダを、選んだフォルダへ移動します（確かめてから。解析の結果は引き継ぎます。"
+                                 L"左のフォルダ一覧のフォルダにドラッグしても）";
         case CMD_TAG_EDIT: return L"タグの手動編集を入れる・切る（プレビューのタグをクリックで 確定 → 否定 → そのまま、＋で足す）";
         case CMD_KEY_SETTINGS: return L"ショートカットキーの割り当てを変えます（Ctrl+K）";
         case CMD_CHECK_UPDATE: return L"新しい版が出ていないか確かめ、あれば更新します";
@@ -8013,7 +8023,7 @@ void appendMainMenus(HMENU root) {
         AppendMenuW(parent, MF_POPUP, reinterpret_cast<UINT_PTR>(m), title);
     };
     auto popup = [&](const wchar_t* title, std::initializer_list<int> cmds) { sub(root, title, cmds); };
-    popup(L"ファイル(&F)", {CMD_DELETE, 0, CMD_MANAGE_ROOTS, CMD_SCAN_FOLDER, CMD_SCAN_FOLDER_TOP, CMD_SCAN_TASKS, 0, CMD_INDEXER_TOGGLE,
+    popup(L"ファイル(&F)", {CMD_DELETE, CMD_MOVE_TO, 0, CMD_MANAGE_ROOTS, CMD_SCAN_FOLDER, CMD_SCAN_FOLDER_TOP, CMD_SCAN_TASKS, 0, CMD_INDEXER_TOGGLE,
                             CMD_INDEXER_AUTOSTART, 0, CMD_EXIT});
     HMENU view = CreatePopupMenu();
     fill(view, {CMD_TAB_EXPLORER, CMD_TAB_DUPES, CMD_TAB_SEARCH, CMD_TAB_QUERY, 0, CMD_REFRESH, 0, CMD_VIEW_TREE, CMD_VIEW_PREVIEW, 0,
@@ -8279,6 +8289,41 @@ void ExplorerApp::ExplorerDeleted(const std::vector<std::wstring>& paths) {
         logs::error(std::string("削除した画像の解析の結果を退避できなかった（次の解析で片付ける）: ") + e.what());
         indexer::requestRescan(app.dataDir);
     }
+}
+
+// エクスプローラーの画面で移動したファイル・フォルダ（v3.16）: その画像の DB のパスを新しい場所に書き換える
+// （タグ・段階・CLIP は画像の番号に付いているので引き継ぐ。解析はやり直さない）。監視フォルダの外へ出したものは休止中にする
+void ExplorerApp::ExplorerMoved(const std::vector<std::pair<std::wstring, std::wstring>>& moves) {
+    Db* db = uiDb();
+    if (!db || moves.empty()) return;
+    std::vector<std::pair<std::string, std::string>> pairs;
+    for (const auto& [from, to] : moves) pairs.emplace_back(narrow(stripTrailingSlash(from)), narrow(stripTrailingSlash(to)));
+    std::vector<std::string> roots;
+    for (const auto& r : folderList()) roots.push_back(narrow(stripTrailingSlash(r)));
+    try {
+        const HCURSOR old = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
+        const size_t n = moveImagePaths(*db, pairs, roots);
+        SetCursor(old);
+        std::string where = pairs.front().second;
+        const size_t sep = where.find_last_of("\\/");
+        if (sep != std::string::npos) where = where.substr(0, sep);
+        if (n) logs::info("画像 " + std::to_string(n) + " 枚を " + where + " へ移動した（パスを書き換えた。解析の結果は引き継ぐ）");
+        app.infoCache.clear();
+    } catch (const std::exception& e) {
+        logs::error(std::string("移動した画像のパスを書き換えられなかった（次の解析で見分ける）: ") + e.what());
+        if (!indexer::isRunning())  // 動いていれば、すぐ下で常駐解析に任せる
+            logBox(app.hwnd, (L"移動した画像の解析の結果を引き継げませんでした（次の解析で、動かした画像として見分けます）: " + widen(e.what())).c_str(),
+                   L"移動", MB_ICONWARNING);
+    }
+    // 常駐解析にも合わせてもらう（監視フォルダの外へ出した分の休止中・書き換えに間に合わなかった分など）
+    if (indexer::isRunning()) indexer::requestRescan(app.dataDir);
+}
+
+bool ExplorerApp::ExplorerUnderRoot(const std::wstring& path) { return underAnyRoot(path); }
+
+std::wstring ExplorerApp::ExplorerPickFolder(const std::wstring& title, const std::wstring& start) {
+    const auto picked = pickFolders(title.c_str(), start, false);
+    return picked.empty() ? std::wstring() : stripTrailingSlash(picked[0]);
 }
 
 class KeyHost : public KeyMapHost {
@@ -8637,6 +8682,9 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     break;
                 case CMD_DELETE:
                     if (ex.view && ex.view->Visible()) ex.view->DeleteSelected();
+                    break;
+                case CMD_MOVE_TO:
+                    if (ex.view && ex.view->Visible()) ex.view->MoveSelectedTo();
                     break;
                 case CMD_CLEANUP: cleanupUi(); break;
                 case IDC_HOME_MORE: homeMoreMenu(); break;

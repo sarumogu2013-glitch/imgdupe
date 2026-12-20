@@ -56,4 +56,10 @@ MoveReport matchMovedImages(Db& db, const std::vector<ScannedFile>& files, const
 // 書き換え先に別の画像の行が既にあれば（新しい場所を先に調べた）、手動の確定をこちらに移してから、その行を消す。書き換えた数を返す
 size_t moveRootPaths(Db& db, const std::string& oldRoot, const std::string& newRoot);
 
+// エクスプローラーの画面で移動した画像のパスを書き換える（v3.16）。moves: 古いパス → 新しいパス（ファイルかフォルダ。
+// フォルダなら、その下の画像も全部）。タグ・段階・CLIP は画像の番号に付いているので、そのまま引き継ぐ（解析はやり直さない）。
+// 書き換え先に別の画像の行が既にあれば、moveRootPaths と同じに、手動の確定をこちらに移してから、その行を消す。
+// roots（監視フォルダ）が空でなければ、書き換えた画像の休止中の印を合わせる（外なら休止中、中なら戻す）。書き換えた数を返す
+size_t moveImagePaths(Db& db, const std::vector<std::pair<std::string, std::string>>& moves, const std::vector<std::string>& roots);
+
 }  // namespace imgdupe

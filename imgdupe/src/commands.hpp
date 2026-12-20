@@ -98,6 +98,7 @@ enum Cmd : int {
     CMD_COVER_5,
     CMD_DELETE,           // 削除（ごみ箱へ）
     CMD_CLEANUP,          // クリーンナップ（監視フォルダを調べ直して、DB を今のファイルに合わせる）
+    CMD_MOVE_TO,          // 指定したフォルダに移動（v3.16）
 };
 
 struct CmdInfo {

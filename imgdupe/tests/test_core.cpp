@@ -948,6 +948,87 @@ static void testMoveCarry() {
     fs::remove_all(dir);
 }
 
+// v3.16: エクスプローラーの画面で移動した画像のパスを書き換える（ファイル 1 つ・フォルダごと・書き換え先に行がある時）
+static void testMoveImagePaths() {
+    const fs::path dir = fs::temp_directory_path() / "imgdupe-moveimg";
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    Db d;
+    CHECK(d.open((dir / "imgdupe.db").string()));
+    auto ids = upsertScanned(d, {{"E:\\pics\\a.jpg", 1, 1},
+                                 {"E:\\pics\\sub\\b.jpg", 2, 1},
+                                 {"E:\\pics\\sub\\deep\\c.jpg", 3, 1},
+                                 {"E:\\pics\\subx\\d.jpg", 4, 1},
+                                 {"E:\\out\\e.jpg", 5, 1},
+                                 {"E:/slash/f.jpg", 6, 1}});
+    const int64_t a = ids["E:\\pics\\a.jpg"], b = ids["E:\\pics\\sub\\b.jpg"], c = ids["E:\\pics\\sub\\deep\\c.jpg"];
+    const int64_t e = ids["E:\\out\\e.jpg"], f = ids["E:/slash/f.jpg"];
+    setManualTag(d, a, "miku", true);
+    d.exec(("INSERT INTO stages(image_id,stage,state,version) VALUES(" + std::to_string(a) + ",'tagger',1,7)").c_str());
+    d.exec("DELETE FROM dirty_images");
+    d.exec("DELETE FROM dirty_removed");
+    auto pathOf = [&](int64_t id) {
+        Stmt st(d.handle(), "SELECT path, drive, offline FROM images WHERE id=?");
+        st.bind(1, id);
+        return st.step() ? st.text(0) + "|" + st.text(1) + "|" + std::to_string(st.i64(2)) : std::string();
+    };
+    const std::vector<std::string> roots = {"E:\\pics", "F:\\keep"};
+
+    // ファイル 1 つ（別のドライブの監視フォルダへ）。タグ・段階は同じ行のまま
+    CHECK(moveImagePaths(d, {{"E:\\pics\\a.jpg", "F:\\keep\\a.jpg"}}, roots) == 1);
+    CHECK(pathOf(a) == "F:\\keep\\a.jpg|" + driveOf("F:\\keep\\a.jpg") + "|0");
+    {
+        bool manual = false;
+        for (const auto& t : tagsOf(d, a)) manual |= t.tag == "miku" && t.manual;
+        CHECK(manual);
+        Stmt st(d.handle(), "SELECT count(*) FROM stages WHERE image_id=? AND stage='tagger'");
+        st.bind(1, a);
+        CHECK(st.step() && st.i64(0) == 1);  // 解析はやり直さない
+        // ドライブ記録への書き戻し: 動かした画像と、前のパスが記録される
+        Stmt di(d.handle(), "SELECT count(*) FROM dirty_images WHERE image_id=?");
+        di.bind(1, a);
+        CHECK(di.step() && di.i64(0) == 1);
+        Stmt dr(d.handle(), "SELECT count(*) FROM dirty_removed WHERE path='E:\\pics\\a.jpg'");
+        CHECK(dr.step() && dr.i64(0) == 1);
+    }
+
+    // フォルダごと（監視フォルダの外へ: 休止中になる）。E:\pics\subx は別のフォルダなので動かさない。末尾の \ は無視
+    CHECK(moveImagePaths(d, {{"E:\\pics\\sub\\", "E:\\out\\sub"}}, roots) == 2);
+    CHECK(pathOf(b) == "E:\\out\\sub\\b.jpg|" + driveOf("E:\\out\\sub\\b.jpg") + "|1");
+    CHECK(pathOf(c) == "E:\\out\\sub\\deep\\c.jpg|" + driveOf("E:\\out\\sub\\deep\\c.jpg") + "|1");
+    CHECK(pathOf(ids["E:\\pics\\subx\\d.jpg"]).rfind("E:\\pics\\subx\\d.jpg|", 0) == 0);
+
+    // 監視フォルダの中へ戻す（大文字小文字だけ違う書き方でも中）: 休止中を戻す
+    CHECK(moveImagePaths(d, {{"E:\\out\\sub\\b.jpg", "e:\\PICS\\b.jpg"}}, roots) == 1);
+    CHECK(pathOf(b) == "e:\\PICS\\b.jpg|" + driveOf("e:\\PICS\\b.jpg") + "|0");
+
+    // DB に / の書き方で入っている画像も見つける（新しいパスも / で書く）
+    CHECK(moveImagePaths(d, {{"E:\\slash\\f.jpg", "E:\\pics\\f.jpg"}}, {}) == 1);
+    CHECK(pathOf(f).rfind("E:/pics/f.jpg|", 0) == 0);
+
+    // 書き換え先に別の画像の行が既にある（常駐解析が先に見つけた）: その行の手動の確定をこちらへ移して、その行を消す
+    auto ids2 = upsertScanned(d, {{"F:\\keep\\e.jpg", 5, 1}});
+    const int64_t dup = ids2["F:\\keep\\e.jpg"];
+    CHECK(dup && dup != e);
+    setManualTag(d, dup, "new_side", true);
+    const int64_t before = imageCount(d);
+    CHECK(moveImagePaths(d, {{"E:\\out\\e.jpg", "F:\\keep\\e.jpg"}}, roots) == 1);
+    CHECK(imageCount(d) == before - 1);
+    CHECK(pathOf(dup).empty() && pathOf(e).rfind("F:\\keep\\e.jpg|", 0) == 0);
+    {
+        bool kept = false;
+        for (const auto& t : tagsOf(d, e)) kept |= t.tag == "new_side" && t.manual;
+        CHECK(kept);
+    }
+
+    // 何もしない: 空・同じ場所・DB に無いもの
+    CHECK(moveImagePaths(d, {}, roots) == 0);
+    CHECK(moveImagePaths(d, {{"F:\\keep\\a.jpg", "F:\\keep\\a.jpg\\"}}, roots) == 0);
+    CHECK(moveImagePaths(d, {{"G:\\none.jpg", "H:\\none.jpg"}}, roots) == 0);
+    d.close();
+    fs::remove_all(dir);
+}
+
 
 // データ保護の 3 回目: ドライブの正本（ドライブの代わりに一時フォルダを使う。パスは "Q:" で始まる形にして、正本のフォルダだけ差し替える）
 static void testDriveStore() {
@@ -3725,6 +3806,7 @@ int main() {
     testScanTasks();
     testArchive();
     testMoveCarry();
+    testMoveImagePaths();
     testDriveStore();
     testMeta();
     testSearch();

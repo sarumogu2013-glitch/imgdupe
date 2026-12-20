@@ -102,6 +102,12 @@ class ExplorerHost {
   // kind 0: タグ（edit なら手動編集の形）、1: プロパティ（全部にある項目だけ。値が違えば「複数のプロパティ」）
   virtual void ExplorerRequestSummary(int kind, unsigned token, const std::vector<std::wstring>& paths, bool edit) = 0;
   virtual void ExplorerDeleted(const std::vector<std::wstring>& paths) { (void)paths; }  // ごみ箱に移した（DB から片付ける）
+  // 移動した（古いパス → 新しいパス。ファイルかフォルダ）。DB のパスを書き換える（解析の結果は引き継ぐ。v3.16）
+  virtual void ExplorerMoved(const std::vector<std::pair<std::wstring, std::wstring>>& moves) { (void)moves; }
+  // path が監視フォルダのどれかの中（か、そのもの）か。ExplorerIsRoot は「そのもの」だけ
+  virtual bool ExplorerUnderRoot(const std::wstring& path) { (void)path; return true; }
+  // フォルダを 1 つ選んでもらう（start: 初めに開く場所）。キャンセルなら空
+  virtual std::wstring ExplorerPickFolder(const std::wstring& title, const std::wstring& start) { (void)title; (void)start; return std::wstring(); }
   virtual void ExplorerSearchTags(const std::vector<std::wstring>& tags) = 0;       // タグ（すべてを持つ画像）で検索する
   virtual void ExplorerFindSimilarAi(const std::wstring& path) = 0;                 // 似た画像（CLIP）を探す
   virtual void ExplorerRelookup(const std::wstring& path) = 0;                      // 出典を調べ直す
@@ -157,6 +163,7 @@ class Explorer {
   void SetGroups(const std::wstring& title, std::vector<ExplorerGroup> groups);
   void AddTrayTag(const std::wstring& tag);
   void DeleteSelected();  // 選んでいるものを削除（ごみ箱へ。確かめてから）
+  void MoveSelectedTo();  // 選んでいるものを、選んだフォルダへ移動（確かめてから。まとまりは除く）
   HWND GridWindow() const;  // 真ん中の一覧（フォーカスがここにある時だけ Delete キーで削除する）
   // ExplorerRequestSummary の結果（token が今のものでなければ捨てる）
   void SetSummary(int kind, unsigned token, std::vector<ExplorerTag> tags, std::vector<std::pair<std::wstring, std::wstring>> props);

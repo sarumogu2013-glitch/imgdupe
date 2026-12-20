@@ -118,6 +118,7 @@ const std::vector<CmdInfo> kCommands = {
     {CMD_COVER_5, "Cover5", L"最後の一つ前と最後(&5)", ""},
     {CMD_DELETE, "Delete", L"削除（ごみ箱へ）(&D)", "Delete"},
     {CMD_CLEANUP, "Cleanup", L"クリーンナップ（DB とフォルダの整合）(&L)...", ""},
+    {CMD_MOVE_TO, "MoveTo", L"指定したフォルダに移動(&V)...", ""},
 };
 
 std::string trim(const std::string& s) {

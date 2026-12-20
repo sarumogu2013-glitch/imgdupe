@@ -3,7 +3,7 @@
 // その下は左からフォルダ一覧 (ツリー)、サムネイルの一覧、プレビュー、いちばん下に「同じ画像」の一覧。境目はドラッグで動かせる。
 // サムネイルは裏のスレッドで WIC で読み、プレビュー、見えているものの順に出す。
 // mgview との違い: PDF は扱わない。サムネイルの右下にインデックスの状態の印。画像・URL のドロップ、アドレスバーの URL、
-// Ctrl+V で「同じ画像を探す」。右クリックのメニュー。
+// Ctrl+V で「同じ画像を探す」。右クリックのメニュー。一覧から左のフォルダ一覧のフォルダへドラッグすると、確かめてから移動 (v3.16)。
 
 #ifndef UNICODE
 #define UNICODE
@@ -59,7 +59,8 @@ enum {
   ID_VIEW, ID_SORT, ID_SORT_DIR
 };
 enum { MENU_OPEN = 1, MENU_SHOW, MENU_COPY, MENU_SAME, MENU_ADD_ROOT, MENU_TAG_SEARCH, MENU_TAG_TRAY, MENU_TAG_COPY, MENU_TAG_RENAME, MENU_SAVE_SMART, MENU_BULK_TAG, MENU_SIMILAR_AI,
-       MENU_RELOOKUP, MENU_SCAN_TOP, MENU_REMOVE_ROOT, MENU_TAG_EDIT, MENU_TEACH, MENU_TAG_PAGE, MENU_DELETE };
+       MENU_RELOOKUP, MENU_SCAN_TOP, MENU_REMOVE_ROOT, MENU_TAG_EDIT, MENU_TEACH, MENU_TAG_PAGE, MENU_DELETE,
+       MENU_MOVE_TO };
 constexpr int kListOrder = 4;  // 並び順の「検索結果の順」
 constexpr int kFolderSort = 5;  // 詳細表示の「フォルダ」の列（検索の結果）
 constexpr int kIndexSort = 6;   // 詳細表示の「インデックス」の列（進み具合）
@@ -247,6 +248,8 @@ std::wstring FormatBytes(ULONGLONG b) {
 }
 
 bool g_draggingOut = false;  // 自分からファイルをドラッグしている (自分の上に落としても受け取らない)
+bool g_dragCanMove = false;  // 今のドラッグは、フォルダ一覧 (ツリー) のフォルダに落とすと移動できる (一覧から掴んだ時だけ)
+bool g_overTreeFolder = false;  // ツリーのフォルダの上にいる (カーソルをコピーの形にしない)
 
 // 外へドラッグするファイル (CF_HDROP だけを渡す)
 class FileDataObject final : public IDataObject {
@@ -347,7 +350,14 @@ class DropSource final : public IDropSource {
     if (!(keys & (MK_LBUTTON | MK_RBUTTON))) return DRAGDROP_S_DROP;
     return S_OK;
   }
-  HRESULT STDMETHODCALLTYPE GiveFeedback(DWORD) override { return DRAGDROP_S_USEDEFAULTCURSORS; }
+  HRESULT STDMETHODCALLTYPE GiveFeedback(DWORD) override {
+    // ツリーのフォルダの上 (落とすと移動): コピーの「+」の形にしない (外へはコピーかショートカットだけなので、効果はコピーのまま)
+    if (g_overTreeFolder) {
+      SetCursor(LoadCursor(nullptr, IDC_ARROW));
+      return S_OK;
+    }
+    return DRAGDROP_S_USEDEFAULTCURSORS;
+  }
 
  private:
   LONG ref_ = 1;
@@ -432,6 +442,87 @@ class DropTarget final : public IDropTarget {
   LONG ref_ = 1;
   bool ok_ = false;
   std::function<void(const std::vector<std::wstring>&, const std::wstring&)> onDrop_;
+};
+
+// フォルダ一覧 (ツリー) へのドロップ (v3.16)。
+// 自分の一覧から掴んだもの (g_draggingOut で g_dragCanMove) は、カーソルの下のフォルダを移動先として示し、落とした所を onDrop で知らせるだけ
+// (効果は DROPEFFECT_NONE を返す。実際の移動は DoDragDrop から戻った後。OLE のドロップの中で確認の窓や SHFileOperation を出さない)。
+// 外からのドロップは、今までどおり fallback (エクスプローラーの窓の DropTarget。「同一画像を探す」など) に任せる
+class TreeDropTarget final : public IDropTarget {
+ public:
+  // over: 画面の座標の下のフォルダを示して、そのパスを返す (フォルダでなければ空)。leave: 示したのを消す
+  TreeDropTarget(IDropTarget* fallback, std::function<std::wstring(POINTL)> over, std::function<void()> leave,
+                 std::function<void(const std::wstring&)> onDrop)
+      : fallback_(fallback), over_(std::move(over)), leave_(std::move(leave)), onDrop_(std::move(onDrop)) {
+    if (fallback_) fallback_->AddRef();
+  }
+  virtual ~TreeDropTarget() {
+    if (fallback_) fallback_->Release();
+  }
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+    if (riid == IID_IUnknown || riid == IID_IDropTarget) {
+      *ppv = static_cast<IDropTarget*>(this);
+      AddRef();
+      return S_OK;
+    }
+    *ppv = nullptr;
+    return E_NOINTERFACE;
+  }
+  ULONG STDMETHODCALLTYPE AddRef() override { return ULONG(InterlockedIncrement(&ref_)); }
+  ULONG STDMETHODCALLTYPE Release() override {
+    LONG r = InterlockedDecrement(&ref_);
+    if (!r) delete this;
+    return ULONG(r);
+  }
+  HRESULT STDMETHODCALLTYPE DragEnter(IDataObject* data, DWORD keys, POINTL pt, DWORD* effect) override {
+    own_ = g_draggingOut;
+    if (!own_) {
+      if (fallback_) return fallback_->DragEnter(data, keys, pt, effect);
+      *effect = DROPEFFECT_NONE;
+      return S_OK;
+    }
+    return DragOver(keys, pt, effect);
+  }
+  HRESULT STDMETHODCALLTYPE DragOver(DWORD keys, POINTL pt, DWORD* effect) override {
+    if (!own_) {
+      if (fallback_) return fallback_->DragOver(keys, pt, effect);
+      *effect = DROPEFFECT_NONE;
+      return S_OK;
+    }
+    const bool ok = g_dragCanMove && !over_(pt).empty();
+    g_overTreeFolder = ok;
+    if (!ok) leave_();
+    // 外へのドラッグはコピーかショートカットしか許していないので、落とせる印はコピーで返す (カーソルは DropSource が矢印にする)
+    *effect = ok ? DROPEFFECT_COPY : DROPEFFECT_NONE;
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE DragLeave() override {
+    if (!own_) return fallback_ ? fallback_->DragLeave() : HRESULT(S_OK);
+    g_overTreeFolder = false;
+    leave_();
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE Drop(IDataObject* data, DWORD keys, POINTL pt, DWORD* effect) override {
+    if (!own_) {
+      if (fallback_) return fallback_->Drop(data, keys, pt, effect);
+      *effect = DROPEFFECT_NONE;
+      return S_OK;
+    }
+    const std::wstring dest = g_dragCanMove ? over_(pt) : std::wstring();
+    g_overTreeFolder = false;
+    leave_();
+    *effect = DROPEFFECT_NONE;  // ここではファイルを動かさない (DoDragDrop の後で、確かめてから移動する)
+    if (!dest.empty()) onDrop_(dest);
+    return S_OK;
+  }
+
+ private:
+  LONG ref_ = 1;
+  bool own_ = false;
+  IDropTarget* fallback_ = nullptr;
+  std::function<std::wstring(POINTL)> over_;
+  std::function<void()> leave_;
+  std::function<void(const std::wstring&)> onDrop_;
 };
 
 }  // namespace
@@ -567,23 +658,250 @@ class ExplorerImpl {
     LoadList(next);
   }
 
+  // 一覧から掴んだ: 外へはコピーかショートカット。左のフォルダ一覧のフォルダに落とせば、そこへ移動する（確かめてから）
   void StartDragOut() {
     std::vector<std::wstring> paths;
     for (auto& p : SelectedPaths())
       if (!p.empty()) paths.push_back(p);
-    DragPathsOut(paths);
+    bool stack = false;
+    const std::vector<std::wstring> movable = MovableSelection(&stack);  // 移動するのは、まとまりでないものだけ
+    DragPathsOut(paths, true);
+    if (!treeDropDir.empty()) {
+      std::wstring dest;
+      dest.swap(treeDropDir);
+      if (movable.empty()) {
+        if (stack) MessageBoxW(GetAncestor(hwnd, GA_ROOT), L"まとまりはそのままでは移動できません。開いて、中の画像を選んでから移動してください。", L"移動", MB_ICONINFORMATION);
+      } else {
+        MovePathsTo(movable, dest, stack);
+      }
+    }
   }
-  void DragPathsOut(const std::vector<std::wstring>& paths) {
+  // canMove: フォルダ一覧のフォルダに落とせる（落とした所は treeDropDir に入る。動かすのは呼んだ側）
+  void DragPathsOut(const std::vector<std::wstring>& paths, bool canMove = false) {
+    treeDropDir.clear();
     if (paths.empty()) return;
     auto* data = new FileDataObject(paths);
     auto* source = new DropSource();
     DWORD effect = DROPEFFECT_NONE;
     g_draggingOut = true;
-    // コピーかショートカットだけ (移動はさせない。DB のパスがずれないように)
+    g_dragCanMove = canMove;
+    // 外へはコピーかショートカットだけ (移動はさせない。DB のパスがずれないように。移動はアプリの中のフォルダ一覧へ落とした時だけ)
     DoDragDrop(data, source, DROPEFFECT_COPY | DROPEFFECT_LINK, &effect);
     g_draggingOut = false;
+    g_dragCanMove = false;
+    g_overTreeFolder = false;
+    TreeDropHighlight(nullptr);
     data->Release();
     source->Release();
+  }
+
+  // 移動できる選んでいるもの（まとまりは除く。除いたら *stack = true）
+  std::vector<std::wstring> MovableSelection(bool* stack) const {
+    std::vector<std::wstring> out;
+    for (int i : PickedIndices()) {
+      const Item& it = items[size_t(i)];
+      if (it.Stack()) *stack = true;
+      else if (!it.path.empty()) out.push_back(it.path);
+    }
+    return out;
+  }
+
+  // 選んでいるものを、選んだフォルダへ移動する（右クリック・ファイルのメニュー）
+  void MoveSelectedTo() {
+    if (!ConfirmTagEdit()) return;  // 手動編集で保存していない変更
+    bool stack = false;
+    const std::vector<std::wstring> paths = MovableSelection(&stack);
+    if (paths.empty()) {
+      if (stack) MessageBoxW(GetAncestor(hwnd, GA_ROOT), L"まとまりはそのままでは移動できません。開いて、中の画像を選んでから移動してください。", L"移動", MB_ICONINFORMATION);
+      else MessageBeep(MB_OK);
+      return;
+    }
+    // 初めに開く場所: 今のフォルダ（検索の結果なら、動かすものの親フォルダ）
+    const std::wstring start = !listMode && !dir.empty() ? dir : FolderOf(paths.front());
+    const std::wstring dest = host->ExplorerPickFolder(L"移動先のフォルダを選ぶ", start);
+    if (dest.empty()) return;
+    MovePathsTo(paths, dest, stack);
+  }
+
+  // paths（ファイル・フォルダ）を destDir へ移動する（v3.16）。必ず確かめてから。同じ名前が移動先にあれば Windows が聞く。
+  // 動いたものだけ、ホストに DB のパスを書き換えてもらい、一覧を直す（検索の結果なら、新しいパスで結果に残す）。
+  // stackSkipped: 選んだものにまとまりがあって、外してある
+  void MovePathsTo(const std::vector<std::wstring>& paths, const std::wstring& destDir, bool stackSkipped = false) {
+    if (!ConfirmTagEdit()) return;  // 手動編集で保存していない変更
+    HWND owner = GetAncestor(hwnd, GA_ROOT);
+    auto key = [](std::wstring d) {  // 比べる形（末尾の区切りを除いて小文字）
+      while (!d.empty() && (d.back() == L'\\' || d.back() == L'/')) d.pop_back();
+      if (!d.empty()) CharLowerBuffW(&d[0], DWORD(d.size()));
+      return d;
+    };
+    std::wstring dest = destDir;
+    while (dest.size() > 3 && (dest.back() == L'\\' || dest.back() == L'/')) dest.pop_back();
+    const DWORD destAttr = dest.empty() ? INVALID_FILE_ATTRIBUTES : GetFileAttributesW(dest.c_str());
+    if (destAttr == INVALID_FILE_ATTRIBUTES || !(destAttr & FILE_ATTRIBUTE_DIRECTORY)) {
+      MessageBoxW(owner, (L"移動先のフォルダが見つかりません。\r\n" + dest).c_str(), L"移動", MB_ICONWARNING);
+      return;
+    }
+    // 移動できないものを外す: もう移動先にあるもの・フォルダをそれ自身やその中へ動かそうとするもの・もう無いもの
+    std::vector<std::wstring> list;
+    size_t same = 0, inside = 0;
+    std::set<std::wstring> seen;
+    for (const auto& p : paths) {
+      if (p.empty() || !seen.insert(key(p)).second) continue;
+      if (key(FolderOf(p)) == key(dest)) {
+        ++same;
+        continue;
+      }
+      if (IsUnder(dest, p)) {
+        ++inside;
+        continue;
+      }
+      if (GetFileAttributesW(p.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
+      list.push_back(p);
+    }
+    // 選んだフォルダの中のものは、そのフォルダと一緒に動く（別には動かさない）
+    std::vector<std::wstring> folders;
+    for (const auto& p : list)
+      if (GetFileAttributesW(p.c_str()) & FILE_ATTRIBUTE_DIRECTORY) folders.push_back(p);
+    if (!folders.empty())
+      list.erase(std::remove_if(list.begin(), list.end(),
+                                [&](const std::wstring& p) {
+                                  for (const auto& d : folders)
+                                    if (p.size() > d.size() && IsUnder(p, d)) return true;
+                                  return false;
+                                }),
+                 list.end());
+    if (list.empty()) {
+      std::wstring why;
+      if (stackSkipped) why += L"まとまりはそのままでは移動できません。開いて、中の画像を選んでから移動してください。\r\n";
+      if (same) why += L"もう移動先のフォルダにあります。\r\n";
+      if (inside) why += L"フォルダを、そのフォルダ自身やその中へは移動できません。\r\n";
+      if (why.empty()) why = L"移動するものが見つかりません。";
+      MessageBoxW(owner, why.c_str(), L"移動", MB_ICONINFORMATION);
+      return;
+    }
+    std::wstring names;
+    for (size_t k = 0; k < list.size() && k < 5; k++) names += L"\r\n" + NameOf(list[k]);
+    if (list.size() > 5) names += L"\r\n…ほか " + std::to_wstring(list.size() - 5) + L" 個";
+    std::wstring msg = std::to_wstring(list.size()) + L" 個を次のフォルダへ移動しますか？\r\n" + dest + L"\r\n" + names;
+    if (stackSkipped || same || inside) msg += L"\r\n\r\n（まとまり・もう移動先にあるもの・フォルダ自身の中へは移動しません）";
+    if (!host->ExplorerUnderRoot(dest))
+      msg += L"\r\n\r\n移動先は監視フォルダの外です。移動した画像の解析の結果は休止中になり、検索などに出なくなります。";
+    if (MessageBoxW(owner, msg.c_str(), L"移動", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) return;
+    // 移動先に同じ名前がもうあるもの: Windows が「置き換える・スキップ・両方残す」を聞く。
+    // 置き換えたと分かるもの（大きさと更新日時が元と同じ）だけ動いたとみなす（ほかは常駐解析が後で見分ける）
+    struct Before {
+      bool existed = false;  // 移動先に同じ名前がもうあった
+      bool dir = false;
+      uint64_t size = 0, mtime = 0;
+    };
+    auto stat = [](const std::wstring& p, Before& b) {
+      WIN32_FILE_ATTRIBUTE_DATA a = {};
+      if (!GetFileAttributesExW(p.c_str(), GetFileExInfoStandard, &a)) return false;
+      b.dir = (a.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+      b.size = (uint64_t(a.nFileSizeHigh) << 32) | a.nFileSizeLow;
+      b.mtime = (uint64_t(a.ftLastWriteTime.dwHighDateTime) << 32) | a.ftLastWriteTime.dwLowDateTime;
+      return true;
+    };
+    std::vector<Before> before(list.size());
+    for (size_t k = 0; k < list.size(); k++) {
+      stat(list[k], before[k]);
+      before[k].existed = GetFileAttributesW(Join(dest, NameOf(list[k])).c_str()) != INVALID_FILE_ATTRIBUTES;
+    }
+    std::wstring from, to = dest;
+    for (const auto& p : list) {
+      from += p;
+      from.push_back(L'\0');
+    }
+    from.push_back(L'\0');
+    to.push_back(L'\0');  // c_str() の 0 と合わせて、0 が 2 つ
+    SHFILEOPSTRUCTW op = {};
+    op.hwnd = owner;
+    op.wFunc = FO_MOVE;
+    op.pFrom = from.c_str();
+    op.pTo = to.c_str();
+    op.fFlags = FOF_ALLOWUNDO;  // FOF_NOCONFIRMATION は付けない（同じ名前があれば Windows が聞く。黙って上書きしない）
+    SHFileOperationW(&op);
+    // 本当に動いたもの（元が無くなり、移動先にある）
+    std::vector<std::pair<std::wstring, std::wstring>> moved;
+    for (size_t k = 0; k < list.size(); k++) {
+      const std::wstring np = Join(dest, NameOf(list[k]));
+      if (GetFileAttributesW(list[k].c_str()) != INVALID_FILE_ATTRIBUTES) continue;  // 動かなかった（スキップ・使用中など）
+      Before now;
+      if (!stat(np, now)) continue;
+      if (before[k].existed && (before[k].dir || now.dir || now.size != before[k].size || now.mtime != before[k].mtime))
+        continue;  // 同じ名前があった: 両方残した（別の名前になった）・フォルダをまとめた時は、常駐解析に任せる
+      moved.emplace_back(list[k], np);
+    }
+    if (moved.empty()) return;
+    host->ExplorerMoved(moved);  // DB のパスを書き換える（解析の結果は引き継ぐ）
+    // フォルダ一覧: 移動先と、動かしたフォルダの元の場所を読み直す
+    bool dirs = false;
+    for (const auto& b : before) dirs = dirs || b.dir;
+    if (dirs) {
+      TreeReload(dest);
+      std::set<std::wstring> parents;
+      for (const auto& [a, b] : moved)
+        if (parents.insert(key(FolderOf(a))).second) TreeReload(FolderOf(a));
+    }
+    if (!listMode) {
+      // 次に選ぶもの: 動かしたものの次に残っているもの
+      std::wstring next;
+      const auto picked = PickedIndices();
+      if (!picked.empty())
+        for (int k = picked.back() + 1; k < int(items.size()); k++)
+          if (GetFileAttributesW(items[size_t(k)].path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            next = items[size_t(k)].path;
+            break;
+          }
+      Load(dir, next);
+      return;
+    }
+    // 検索の結果・重複のまとまり: 元のデータ（listEntries）のパスを新しいパスに書き換えて、結果に残す
+    auto renamed = [&](std::wstring& path) {
+      const std::wstring p = key(path);
+      for (const auto& [a, b] : moved) {
+        const std::wstring ka = key(a);
+        if (p == ka) {
+          path = b;
+          return true;
+        }
+        if (p.size() > ka.size() && p.compare(0, ka.size(), ka) == 0 && (p[ka.size()] == L'\\' || p[ka.size()] == L'/')) {
+          path = b + path.substr(a.size());  // 動かしたフォルダの中
+          return true;
+        }
+      }
+      return false;
+    };
+    std::set<std::wstring> now;  // 動かしたもの（新しいパス）。選んだままにする
+    for (auto& e : listEntries)
+      for (auto& m : e) {
+        if (renamed(m)) now.insert(key(m));
+      }
+    for (auto* stack : {&backStack, &forwardStack})
+      for (auto& entry : *stack) renamed(entry.second);  // 戻った時に選ぶもの
+    std::wstring select = SelectedPath();
+    renamed(select);
+    LoadList(select);
+    int count = 0;
+    for (auto& it : items) {
+      it.picked = now.count(key(it.path)) > 0;
+      count += it.picked ? 1 : 0;
+    }
+    if (count > 1) {
+      multi = true;
+      if (sel < 0 || !items[size_t(sel)].picked)
+        for (int k = 0; k < int(items.size()); k++)
+          if (items[size_t(k)].picked) {
+            sel = k;
+            break;
+          }
+      InvalidateRect(grid, nullptr, FALSE);
+      if (preview) InvalidateRect(preview, nullptr, FALSE);
+      UpdatePreview();
+      NotifySelected();
+    } else {
+      for (auto& it : items) it.picked = false;
+    }
   }
   int scrollY = 0;
   bool tracking = false;
@@ -1616,6 +1934,95 @@ class ExplorerImpl {
     return 0;
   }
 
+  // ---- 一覧から掴んだものを、フォルダ一覧のフォルダへ落として移動する（v3.16）
+  TreeDropTarget* treeDrop = nullptr;
+  std::wstring treeDropDir;            // 落としたフォルダ（DoDragDrop から戻った後に移動する）
+  HTREEITEM treeDropHot = nullptr;     // 移動先として示しているフォルダ
+  ULONGLONG treeHotSince = 0, treeScrollAt = 0;
+
+  void TreeDropHighlight(HTREEITEM h) {
+    if (h == treeDropHot) return;
+    treeDropHot = h;
+    if (tree) SendMessageW(tree, TVM_SELECTITEM, TVGN_DROPHILITE, LPARAM(h));  // TreeView_SelectDropTarget
+  }
+
+  // ドラッグ中: カーソル（画面の座標）の下のフォルダを示して、そのパスを返す。端ではスクロールし、少し止まると開く
+  std::wstring TreeDropOver(POINTL screen) {
+    POINT p = {screen.x, screen.y};
+    ScreenToClient(tree, &p);
+    RECT rc;
+    GetClientRect(tree, &rc);
+    const ULONGLONG now = GetTickCount64();
+    const int edge = Px(16);
+    if ((p.y < edge || p.y > rc.bottom - edge) && now - treeScrollAt > 100) {
+      treeScrollAt = now;
+      SendMessageW(tree, WM_VSCROLL, p.y < edge ? SB_LINEUP : SB_LINEDOWN, 0);
+    }
+    TVHITTESTINFO hit = {};
+    hit.pt = p;
+    HTREEITEM h = HTREEITEM(SendMessageW(tree, TVM_HITTEST, 0, LPARAM(&hit)));
+    if (!(hit.flags & (TVHT_ONITEM | TVHT_ONITEMBUTTON | TVHT_ONITEMINDENT | TVHT_ONITEMRIGHT))) h = nullptr;
+    if (h != treeDropHot) {
+      TreeDropHighlight(h);
+      treeHotSince = now;
+    } else if (h && now - treeHotSince > 800) {
+      // 同じフォルダの上で止まった: 開いて、中のフォルダにも落とせるように
+      if (!(SendMessageW(tree, TVM_GETITEMSTATE, WPARAM(h), TVIS_EXPANDED) & TVIS_EXPANDED)) {
+        TreeFill(h);
+        SendMessageW(tree, TVM_EXPAND, TVE_EXPAND, LPARAM(h));
+      }
+    }
+    return h ? TreePath(h) : std::wstring();
+  }
+
+  // フォルダ一覧の中の、パスが d の項目（よく使う場所とドライブの両方から辿れることがあるので全部）。読んだ所だけ辿る
+  void TreeFindAll(HTREEITEM first, const std::wstring& d, std::vector<HTREEITEM>& out) const {
+    for (HTREEITEM h = first; h; h = HTREEITEM(SendMessageW(tree, TVM_GETNEXTITEM, TVGN_NEXT, LPARAM(h)))) {
+      const std::wstring p = TreePath(h);
+      if (!IsUnder(d, p)) continue;
+      if (_wcsicmp(p.c_str(), d.c_str()) == 0) out.push_back(h);
+      else if (treeFilled.count(h)) TreeFindAll(HTREEITEM(SendMessageW(tree, TVM_GETNEXTITEM, TVGN_CHILD, LPARAM(h))), d, out);
+    }
+  }
+
+  void TreeForget(HTREEITEM h) {
+    treeFilled.erase(h);
+    for (HTREEITEM c = HTREEITEM(SendMessageW(tree, TVM_GETNEXTITEM, TVGN_CHILD, LPARAM(h))); c;
+         c = HTREEITEM(SendMessageW(tree, TVM_GETNEXTITEM, TVGN_NEXT, LPARAM(c))))
+      TreeForget(c);
+  }
+
+  // フォルダ d の中を読み直す（移動でフォルダが増えた・減った）。まだ読んでいなければ、開いた時に読む
+  void TreeReload(std::wstring d) {
+    if (!tree || d.empty()) return;
+    while (d.size() > 3 && (d.back() == L'\\' || d.back() == L'/')) d.pop_back();
+    if (d.size() == 2 && d[1] == L':') d += L'\\';
+    std::vector<HTREEITEM> found;
+    TreeFindAll(HTREEITEM(SendMessageW(tree, TVM_GETNEXTITEM, TVGN_ROOT, 0)), d, found);
+    for (HTREEITEM h : found) {
+      if (!treeFilled.count(h)) continue;
+      const bool open = (SendMessageW(tree, TVM_GETITEMSTATE, WPARAM(h), TVIS_EXPANDED) & TVIS_EXPANDED) != 0;
+      treeSyncing = true;  // 選んでいたフォルダが消えても、そこへ移らない
+      for (HTREEITEM c = HTREEITEM(SendMessageW(tree, TVM_GETNEXTITEM, TVGN_CHILD, LPARAM(h))); c;) {
+        HTREEITEM next = HTREEITEM(SendMessageW(tree, TVM_GETNEXTITEM, TVGN_NEXT, LPARAM(c)));
+        TreeForget(c);
+        SendMessageW(tree, TVM_DELETEITEM, 0, LPARAM(c));
+        c = next;
+      }
+      treeSyncing = false;
+      treeFilled.erase(h);
+      TVITEMW it = {};
+      it.mask = TVIF_CHILDREN;
+      it.hItem = h;
+      it.cChildren = 1;  // 開く時に調べる
+      SendMessageW(tree, TVM_SETITEMW, 0, LPARAM(&it));
+      if (open) {
+        TreeFill(h);
+        SendMessageW(tree, TVM_EXPAND, TVE_EXPAND, LPARAM(h));
+      }
+    }
+  }
+
   void Open(int i) {
     if (i < 0 || i >= int(items.size())) return;
     const Item& it = items[size_t(i)];
@@ -1661,6 +2068,7 @@ class ExplorerImpl {
     AppendMenuW(menu, MF_STRING, MENU_COPY, (L"パスをコピー（" + n + L" 個）(&C)").c_str());
     AppendMenuW(menu, MF_STRING, MENU_SHOW, L"エクスプローラーで表示(&E)");
     AppendMenuW(menu, MF_STRING, MENU_DELETE, (L"削除（ごみ箱へ。" + n + L" 個）(&D)").c_str());
+    AppendMenuW(menu, MF_STRING, MENU_MOVE_TO, (L"指定したフォルダに移動（" + n + L" 個）(&V)...").c_str());
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     UINT on = images ? MF_STRING : MF_STRING | MF_GRAYED;
     AppendMenuW(menu, on, MENU_SAVE_SMART, (L"選んだ画像（" + ni + L" 枚）をスマートフォルダに保存(&M)...").c_str());
@@ -1683,6 +2091,7 @@ class ExplorerImpl {
       }
       case MENU_SHOW: ShowInShell(SelectedPath()); break;
       case MENU_DELETE: DeleteSelected(); break;
+      case MENU_MOVE_TO: MoveSelectedTo(); break;
       case MENU_SAVE_SMART: host->ExplorerSaveSelection(); break;
       case MENU_TAG_EDIT: SetTagEditing(!tagEdit); break;
       case MENU_ADD_ROOT:
@@ -1708,7 +2117,10 @@ class ExplorerImpl {
     AppendMenuW(menu, MF_STRING, MENU_OPEN, L"開く(&O)");
     AppendMenuW(menu, MF_STRING, MENU_SHOW, L"エクスプローラーで表示(&E)");
     AppendMenuW(menu, MF_STRING, MENU_COPY, L"パスをコピー(&C)");
-    if (!it.Stack()) AppendMenuW(menu, MF_STRING, MENU_DELETE, L"削除（ごみ箱へ）(&D)");
+    if (!it.Stack()) {
+      AppendMenuW(menu, MF_STRING, MENU_DELETE, L"削除（ごみ箱へ）(&D)");
+      AppendMenuW(menu, MF_STRING, MENU_MOVE_TO, L"指定したフォルダに移動(&V)...");
+    }
     if (it.image) {
       AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
       AppendMenuW(menu, MF_STRING, MENU_SAME, L"同一画像を探す(&S)");
@@ -1739,6 +2151,7 @@ class ExplorerImpl {
       case MENU_OPEN: Open(i); break;
       case MENU_SHOW: ShowInShell(path); break;
       case MENU_DELETE: DeleteSelected(); break;
+      case MENU_MOVE_TO: MoveSelectedTo(); break;
       case MENU_COPY: CopyText(path); break;
       case MENU_SAME: host->ExplorerFindSameFile(path); break;
       case MENU_SIMILAR_AI: host->ExplorerFindSimilarAi(path); break;
@@ -5160,6 +5573,11 @@ class ExplorerImpl {
     drop = new DropTarget([this](const std::vector<std::wstring>& files, const std::wstring& url) { Dropped(files, url); });
     RegisterDragDrop(hwnd, drop);
     RegisterDragDrop(grid, drop);
+    // フォルダ一覧: 一覧から掴んだものを落とすと移動（v3.16）。外からのドロップは drop に任せる（今までと同じ）
+    treeDrop = new TreeDropTarget(
+        drop, [this](POINTL pt) { return TreeDropOver(pt); }, [this] { TreeDropHighlight(nullptr); },
+        [this](const std::wstring& d) { treeDropDir = d; });
+    RegisterDragDrop(tree, treeDrop);
     SetTimer(hwnd, kStateTimer, 5000, nullptr);
     StartWorkers();
     StartPrefetch();
@@ -5170,10 +5588,12 @@ class ExplorerImpl {
 Explorer::Explorer() : impl_(new ExplorerImpl) {}
 Explorer::~Explorer() {
   if (impl_->hwnd) {
+    RevokeDragDrop(impl_->tree);
     RevokeDragDrop(impl_->grid);
     RevokeDragDrop(impl_->hwnd);
     DestroyWindow(impl_->hwnd);
   }
+  if (impl_->treeDrop) impl_->treeDrop->Release();
   if (impl_->drop) impl_->drop->Release();
 }
 
@@ -5263,6 +5683,7 @@ void Explorer::SetGroups(const std::wstring& title, std::vector<ExplorerGroup> g
 void Explorer::AddTrayTag(const std::wstring& tag) { impl_->AddTray(tag); }
 bool Explorer::TagEditing() const { return impl_->tagEdit; }
 void Explorer::DeleteSelected() { impl_->DeleteSelected(); }
+void Explorer::MoveSelectedTo() { impl_->MoveSelectedTo(); }
 HWND Explorer::GridWindow() const { return impl_->grid; }
 void Explorer::SetSummary(int kind, unsigned token, std::vector<ExplorerTag> tags, std::vector<std::pair<std::wstring, std::wstring>> props) {
   impl_->SetSummary(kind, token, std::move(tags), std::move(props));
