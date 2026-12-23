@@ -50,6 +50,39 @@ constexpr wchar_t kViewRibbonClass[] = L"imgdupe_view_ribbon";    // ホーム�
 constexpr wchar_t kStatusIconsClass[] = L"imgdupe_status_icons";  // ステータスバーの右端のアイコン
 constexpr wchar_t kCrumbClass[] = L"imgdupe_explorer_crumbs";
 const wchar_t kListMarker[] = L"\x01list";  // 戻るの履歴で「検索の結果」を表す
+// 履歴の印の中身（v3.17）: 印 + [開いているまとまりの番号] + "#" + 一覧の番号 + "@" + 縦のスクロール
+// （検索を重ねた時、前の検索の一覧へ戻れるように、一覧ごとに番号を付ける）
+struct ListMark {
+  int stack = -1;   // 開いているまとまり（-1 = 一覧そのもの）
+  int id = 0;       // 一覧の番号（0 = 今の一覧）
+  int scroll = -1;  // 縦のスクロール（-1 = 覚えていない）
+};
+bool ParseListMark(const std::wstring& d, ListMark& m) {
+  const size_t n = wcslen(kListMarker);
+  if (d.compare(0, n, kListMarker) != 0) return false;
+  const wchar_t* p = d.c_str() + n;
+  auto number = [&](int& out) {
+    out = _wtoi(p);
+    while (*p >= L'0' && *p <= L'9') ++p;
+  };
+  if (*p >= L'0' && *p <= L'9') number(m.stack);
+  if (*p == L'#') {
+    ++p;
+    number(m.id);
+  }
+  if (*p == L'@') {
+    ++p;
+    number(m.scroll);
+  }
+  return true;
+}
+std::wstring MakeListMark(const ListMark& m) {
+  std::wstring d = kListMarker;
+  if (m.stack >= 0) d += std::to_wstring(m.stack);
+  d += L"#" + std::to_wstring(m.id);
+  if (m.scroll >= 0) d += L"@" + std::to_wstring(m.scroll);
+  return d;
+}
 constexpr UINT WM_THUMB_DONE = WM_APP + 41;  // lParam = ThumbResult*
 constexpr UINT WM_PREFETCHED = WM_APP + 42;  // よく行く場所の中身を先読みした
 constexpr UINT_PTR kStateTimer = 1;
@@ -647,13 +680,12 @@ class ExplorerImpl {
     // まとまりの番号がずれるので、今の場所と「戻る」「進む」の履歴も直す
     auto remap = [&](int index) { return index >= 0 && index < int(moved.size()) ? moved[size_t(index)] : -1; };
     stackIndex = remap(stackIndex);
-    const size_t markerLen = wcslen(kListMarker);
     for (auto* stack : {&backStack, &forwardStack})
       for (auto& entry : *stack) {
-        std::wstring& d = entry.first;
-        if (d.compare(0, markerLen, kListMarker) != 0 || d.size() == markerLen) continue;
-        const int to = remap(_wtoi(d.c_str() + markerLen));
-        d = to >= 0 ? std::wstring(kListMarker) + std::to_wstring(to) : std::wstring(kListMarker);
+        ListMark m;
+        if (!ParseListMark(entry.first, m) || m.stack < 0 || (m.id && m.id != listId)) continue;  // 今の一覧の印だけ
+        m.stack = remap(m.stack);
+        entry.first = MakeListMark(m);
       }
     LoadList(next);
   }
@@ -1190,19 +1222,119 @@ class ExplorerImpl {
     NotifySelected();
   }
 
-  void ShowList(const std::wstring& title, std::vector<std::vector<std::wstring>> entries, int select = -1) {
-    if (!ConfirmTagEdit()) return;  // 手動編集で保存していない変更
-    if (!listMode && !dir.empty()) {
-      backStack.push_back({dir, SelectedPath()});
+  // ---- 一覧（検索の結果・重複など）の履歴（v3.17）: 一覧ごとに番号を付け、今のもの以外は listSnaps に置く。
+  // 「戻る」「進む」で前の一覧へ移る時に入れ替える（検索を重ねた時、前の検索に戻れる）
+  struct ListSnap {
+    std::wstring title;
+    std::vector<std::vector<std::wstring>> entries;
+    int sort = kListOrder;
+  };
+  std::map<int, ListSnap> listSnaps;  // 今のもの以外の一覧（履歴から辿れるものだけ。多くても kMaxLists 個）
+  int listId = 0;                     // 今の一覧の番号（0 = まだ無い）
+  int nextListId = 1;
+  static constexpr size_t kMaxLists = 8;  // 置いておく前の一覧の数（メモリーを使い過ぎないように）
+
+  // 今の一覧を listSnaps に移す
+  void StashList() {
+    if (!listId) return;
+    ListSnap& s = listSnaps[listId];
+    s.title = std::move(listTitle);
+    s.entries = std::move(listEntries);
+    s.sort = listSort;
+    listTitle.clear();
+    listEntries.clear();
+  }
+
+  // 番号 id の一覧を今の一覧にする（今のものは listSnaps へ）。無ければ false
+  bool SwitchList(int id) {
+    if (id == listId) return true;
+    auto it = listSnaps.find(id);
+    if (it == listSnaps.end()) return false;
+    ListSnap snap = std::move(it->second);
+    listSnaps.erase(it);
+    StashList();
+    listId = id;
+    listTitle = std::move(snap.title);
+    listEntries = std::move(snap.entries);
+    listSort = snap.sort;
+    return true;
+  }
+
+  // 履歴から辿れない一覧を捨てる。多すぎる時は古いものから捨てて、その履歴も消す。捨てた番号はホストに知らせる
+  void PruneLists() {
+    std::set<int> used;
+    for (auto* stack : {&backStack, &forwardStack})
+      for (const auto& entry : *stack) {
+        ListMark m;
+        if (ParseListMark(entry.first, m) && m.id) used.insert(m.id);
+      }
+    std::vector<int> drop;
+    for (const auto& kv : listSnaps)
+      if (!used.count(kv.first)) drop.push_back(kv.first);
+    size_t left = listSnaps.size() - drop.size();
+    for (const auto& kv : listSnaps) {  // 番号の小さい方が古い
+      if (left <= kMaxLists) break;
+      if (!used.count(kv.first)) continue;
+      drop.push_back(kv.first);
+      used.erase(kv.first);
+      --left;
+    }
+    if (drop.empty()) return;
+    const std::set<int> gone(drop.begin(), drop.end());
+    for (auto* stack : {&backStack, &forwardStack})
+      stack->erase(std::remove_if(stack->begin(), stack->end(),
+                                  [&](const std::pair<std::wstring, std::wstring>& entry) {
+                                    ListMark m;
+                                    return ParseListMark(entry.first, m) && gone.count(m.id) > 0;
+                                  }),
+                   stack->end());
+    for (int id : drop) {
+      listSnaps.erase(id);
+      host->ExplorerListDropped(id);
+    }
+  }
+
+  // 一覧を出す。how 0: 新しい一覧（今の場所を「戻る」の履歴に積む。今が一覧なら、その一覧も戻れるように置いておく）、
+  // 1: 今の一覧の中身を入れ替える（同じ検索の探し直し。履歴は積まない）、2: 1 と同じで、スクロールもそのまま（更新）。
+  // 一覧の番号を返す（出せなかったら 0）
+  int ShowList(const std::wstring& title, std::vector<std::vector<std::wstring>> entries, int select = -1, int how = 0) {
+    if (!ConfirmTagEdit()) return 0;  // 手動編集で保存していない変更
+    const bool replace = how != 0 && listMode && listId != 0;
+    const int keepScroll = scrollY;
+    if (!replace) {
+      if (listMode || !dir.empty()) {
+        backStack.push_back({Here(), SelectedPath()});
+        if (backStack.size() > 100) backStack.erase(backStack.begin());
+      }
       forwardStack.clear();
-    } else if (listMode) {
-      forwardStack.clear();
+      StashList();
+      listId = nextListId++;
+      PruneLists();
+      listSort = kListOrder;
+    }
+    // 更新で、まとまりを開いている時: 同じまとまりを開いたままにする（中の画像で探す。無くなっていれば一覧へ）
+    std::wstring stackKey, stackSel;
+    if (replace && how == 2 && stackIndex >= 0 && stackIndex < int(listEntries.size())) {
+      stackKey = listEntries[size_t(stackIndex)].front();
+      stackSel = SelectedPath();
     }
     listTitle = title;
     listEntries = std::move(entries);
     stackIndex = -1;
-    listSort = kListOrder;
-    LoadList(select >= 0 && select < int(listEntries.size()) ? listEntries[size_t(select)].front() : std::wstring());
+    if (!stackKey.empty()) {
+      for (size_t e = 0; e < listEntries.size() && stackIndex < 0; e++) {
+        if (listEntries[e].size() < 2) continue;
+        for (const auto& m : listEntries[e])
+          if (_wcsicmp(m.c_str(), stackKey.c_str()) == 0 || (!stackSel.empty() && _wcsicmp(m.c_str(), stackSel.c_str()) == 0)) {
+            stackIndex = int(e);
+            break;
+          }
+      }
+    }
+    if (stackIndex >= 0) LoadList(stackSel);
+    else LoadList(select >= 0 && select < int(listEntries.size()) ? listEntries[size_t(select)].front() : std::wstring());
+    if (replace && how == 2) ScrollTo(keepScroll);
+    return listId;
   }
 
   // まとまりを開く (中の画像を一覧に出す。「戻る」で結果の一覧へ)
@@ -1391,10 +1523,19 @@ class ExplorerImpl {
   }
 
   void Load(const std::wstring& d, const std::wstring& select) {
-    if (d.compare(0, wcslen(kListMarker), kListMarker) == 0) {
-      // 結果の一覧か、その中のまとまり (印の後ろに番号)
-      stackIndex = d.size() > wcslen(kListMarker) ? _wtoi(d.c_str() + wcslen(kListMarker)) : -1;
+    ListMark mark;
+    if (ParseListMark(d, mark)) {
+      // 結果の一覧か、その中のまとまり。前の検索の一覧なら、それに入れ替える（ホストにも知らせて、条件などを戻してもらう）
+      const bool other = mark.id && mark.id != listId;
+      if (other && !SwitchList(mark.id)) {
+        MessageBeep(MB_OK);  // もう置いていない一覧（普通は履歴ごと消してある）
+        UpdateNavButtons();
+        return;
+      }
+      stackIndex = mark.stack;
       LoadList(select);
+      if (mark.scroll >= 0) ScrollTo(mark.scroll);
+      if (other) host->ExplorerListShown(listId);
       return;
     }
     if (listMode) {
@@ -1651,7 +1792,11 @@ class ExplorerImpl {
   // 別のフォルダへ (戻るの履歴に今の場所を積む)
   std::wstring Here() const {
     if (!listMode) return dir;
-    return stackIndex >= 0 ? std::wstring(kListMarker) + std::to_wstring(stackIndex) : std::wstring(kListMarker);
+    ListMark m;
+    m.stack = stackIndex;
+    m.id = listId;
+    m.scroll = scrollY;
+    return MakeListMark(m);
   }
 
   void Navigate(const std::wstring& d, const std::wstring& select) {
@@ -5673,10 +5818,12 @@ void Explorer::SetSame(const std::wstring& title, std::vector<ExplorerMatch> mat
   impl_->SetSame(title, std::move(matches), original);
 }
 
-void Explorer::ShowList(const std::wstring& title, std::vector<std::vector<std::wstring>> entries, int select) {
-  impl_->ShowList(title, std::move(entries), select);
-  SetFocus(impl_->grid);
+int Explorer::ShowList(const std::wstring& title, std::vector<std::vector<std::wstring>> entries, int select, int how) {
+  const int id = impl_->ShowList(title, std::move(entries), select, how);
+  if (how != 2) SetFocus(impl_->grid);  // 更新の時は、フォーカスを動かさない
+  return id;
 }
+int Explorer::ListId() const { return impl_->listMode ? impl_->listId : 0; }
 
 void Explorer::SetGroups(const std::wstring& title, std::vector<ExplorerGroup> groups) { impl_->SetGroups(title, std::move(groups)); }
 

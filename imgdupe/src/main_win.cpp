@@ -266,6 +266,25 @@ struct App {
     size_t searchTotal = 0;
     unsigned searchGen = 0;
     bool searchShown = false;  // 一度でも検索の画面を開いたか
+    // 検索の履歴（v3.17）: エクスプローラーの一覧の番号ごとに、その検索の条件と結果を置く（「戻る」で前の検索に戻す）。
+    // 結果（ids など）は、今のもの（searchListId）は上の searchIds などにあり、ほかはここに移してある
+    struct SearchKept {
+        SearchQuery q;
+        std::vector<float> vec;   // 似た画像（インデックスに無い画像）のベクトル
+        std::wstring label;       // その時の「内容」の欄の文字
+        std::string key;          // 同じ検索かを見分ける
+        std::wstring status;      // 件数などの表示
+        std::vector<int64_t> ids;
+        std::vector<std::wstring> paths;
+        std::vector<float> scores;
+        size_t total = 0;
+    };
+    std::map<int, SearchKept> searchLists;
+    int searchListId = 0;        // searchIds などが、どの一覧のものか（0 = 無い）
+    bool searchWantNew = false;  // 「検索」を押して探した（条件が前と違えば、新しい一覧として「戻る」の履歴に積む）
+    int searchHow = 1;           // 今探している結果の出し方（1: 入れ替える、2: 更新。スクロールもそのまま）
+    bool searchRefreshing = false;  // 更新で探し直している（runSearch に伝える）
+    SearchQuery searchAsked;     // 今探している条件
     std::unordered_map<int, ImageInfo> infoCache;  // 一覧の項目 → 画像の情報
     std::unique_ptr<Db> uiDb;  // 画面の表示に使う DB の接続（UI のスレッドだけで使う）
     std::vector<std::string> sourceNames;    // 出どころの一覧の並び
@@ -361,6 +380,8 @@ struct ExplorerApp : ExplorerHost {
     void ExplorerTagEditChanged(bool on) override;
     void ExplorerRequestSummary(int kind, unsigned token, const std::vector<std::wstring>& paths, bool edit) override;
     void ExplorerDeleted(const std::vector<std::wstring>& paths) override;
+    void ExplorerListShown(int id) override;
+    void ExplorerListDropped(int id) override;
     void ExplorerMoved(const std::vector<std::pair<std::wstring, std::wstring>>& moves) override;
     bool ExplorerUnderRoot(const std::wstring& path) override;
     std::wstring ExplorerPickFolder(const std::wstring& title, const std::wstring& start) override;
@@ -2352,6 +2373,9 @@ void runSearch(bool fromAuto) {
     }
     app.searchShown = true;
     const unsigned gen = ++app.searchGen;
+    if (!fromAuto) app.searchWantNew = true;
+    app.searchHow = app.searchRefreshing ? 2 : 1;
+    app.searchAsked = q;
     searchStatus(L"検索中…");
     const std::string db = narrow(dbPath());
     HWND hwnd = app.hwnd;
@@ -2475,6 +2499,11 @@ void onSearched(SearchDone* p) {
         searchStatus(L"検索できませんでした: " + done->error);
         return;
     }
+    // 前の結果（新しい一覧として出す時は、履歴の方へ移す）
+    std::vector<int64_t> oldIds = std::move(app.searchIds);
+    std::vector<std::wstring> oldPaths = std::move(app.searchPaths);
+    std::vector<float> oldScores = std::move(app.searchScores);
+    const size_t oldTotal = app.searchTotal;
     app.searchIds = std::move(done->result.ids);
     app.searchPaths = std::move(done->paths);
     app.searchTotal = done->result.total;
@@ -2528,7 +2557,48 @@ void onSearched(SearchDone* p) {
         app.returnDir = ex.view->Dir();
         app.returnSel = ex.view->Selected();
     }
-    ex.view->ShowList(L"検索: " + what + L"（" + count + L"）", std::move(entries), select);
+    // 新しい一覧にするか、今の一覧の中身を入れ替えるか（v3.17）: 今出しているのが検索の結果で、条件が同じ（か、並び順を変えた・
+    // タグを変えた後などの自動の探し直し）なら入れ替える。「検索」を押して違う条件で探した時は新しい一覧（「戻る」で前の検索へ）
+    std::string key = queryToJson(app.searchAsked);
+    if (!app.similarVec.empty()) key += "|" + narrow(app.similarLabel);
+    const int shown = ex.view->ListId();
+    const auto cur = app.searchLists.find(shown);
+    const bool replace = shown && shown == app.searchListId && cur != app.searchLists.end() && (!app.searchWantNew || cur->second.key == key);
+    if (!replace) {
+        // 前の検索の結果は、履歴の方へ移しておく（戻った時に使う）
+        const auto old = app.searchLists.find(app.searchListId);
+        if (old != app.searchLists.end()) {
+            old->second.ids = std::move(oldIds);
+            old->second.paths = std::move(oldPaths);
+            old->second.scores = std::move(oldScores);
+            old->second.total = oldTotal;
+        }
+    }
+    const int id = ex.view->ShowList(L"検索: " + what + L"（" + count + L"）", std::move(entries), select, replace ? app.searchHow : 0);
+    if (!id && !replace) {
+        // 出せなかった（手動編集の保存の確かめでキャンセル）: 前の結果のままにする
+        app.searchIds = std::move(oldIds);
+        app.searchPaths = std::move(oldPaths);
+        app.searchScores = std::move(oldScores);
+        app.searchTotal = oldTotal;
+        const auto old = app.searchLists.find(app.searchListId);
+        if (old != app.searchLists.end()) {
+            app.searchIds = std::move(old->second.ids);
+            app.searchPaths = std::move(old->second.paths);
+            app.searchScores = std::move(old->second.scores);
+            app.searchTotal = old->second.total;
+        }
+    }
+    if (id) {
+        App::SearchKept& kept = app.searchLists[id];
+        kept.q = app.searchAsked;
+        kept.vec = app.similarVec;
+        kept.label = app.similarLabel;
+        kept.key = key;
+        kept.status = status;
+        app.searchListId = id;
+    }
+    app.searchWantNew = false;
     searchStatus(status);
     app.reselect = -1;
     app.reselectPath.clear();
@@ -5987,13 +6057,27 @@ void onProgress(ProgressDone* p) {
     if (ex.view) ex.view->SetProgress(done->dir, ps.cache);
 }
 
-// 更新: 画面の控えを捨てて今の場所を読み直す（DB の接続・画像の情報・タグの表示名も読み直す）。バックグラウンドの解析はしない
+void restoreSearchUi(const App::SearchKept& kept);
+
+// 更新: 画面の控えを捨てて今の場所を読み直す（DB の接続・画像の情報・タグの表示名も読み直す）。バックグラウンドの解析はしない。
+// 検索の結果を出している時は、その検索を同じ条件で探し直して、同じ一覧の中身を入れ替える（v3.17。移動したファイルは新しいパスで出る。
+// 選んでいるもの・スクロールはそのまま。「戻る」の履歴は積まない）
 void refreshView() {
     app.infoCache.clear();
     app.uiDb.reset();  // 次に使う時に開き直す
     loadTagLabels();
     if (ex.view) ex.view->Refresh();
     if (ex.view) ex.view->SetSameStatus(L"再読み込みしました（解析はしていません。新しいファイルは、タスクトレイの常駐解析が解析します）");
+    if (ex.view && ex.view->ListId() && ex.view->ListId() == app.searchListId) {
+        const auto it = app.searchLists.find(app.searchListId);
+        if (it != app.searchLists.end()) {
+            restoreSearchUi(it->second);  // 探した時の条件で（探した後に欄を書き換えていても）
+            app.reselectPath = ex.view->Selected();
+            app.searchRefreshing = true;
+            runSearch(true);
+            app.searchRefreshing = false;
+        }
+    }
     logs::info("更新した");
 }
 
@@ -7875,7 +7959,7 @@ const wchar_t* commandHelp(int id) {
         case CMD_REMAP_ROOT:
             return L"ドライブレターやフォルダの名前が変わった・動かした監視フォルダの、新しい場所を指定します（作ったタグ・CLIP などはそのまま引き継ぎ、解析をやり直しません）";
         case CMD_ARCHIVE: return L"見つからなくなった画像（消した・動かした・ゴミ箱を空にした）のタグ・CLIP などを退避してあります。一覧を見て、要らないものを消せます";
-        case CMD_REFRESH: return L"画面の控え（フォルダの中身・サムネイル・画像の情報）を捨てて、今の場所を読み直します。移動したファイルが残っている時など（Ctrl+F5）。"
+        case CMD_REFRESH: return L"画面の控え（フォルダの中身・サムネイル・画像の情報）を捨てて、今の場所を読み直します。検索の結果なら同じ条件で探し直します。移動したファイルが残っている時など（Ctrl+F5）。"
                                  L"常駐解析はしません（要る時はタスクトレイの解析から）";
         case CMD_FIND_SAME: return L"選んだ画像と同じ画像（完全一致・見た目一致）を、今いるフォルダに関係なく調べた全部のフォルダから探して一覧に出します（Ctrl+M）";
         case CMD_STATS: return L"タグ・作者・形式などの数を表とグラフで見ます";
@@ -8320,6 +8404,55 @@ void ExplorerApp::ExplorerMoved(const std::vector<std::pair<std::wstring, std::w
 }
 
 bool ExplorerApp::ExplorerUnderRoot(const std::wstring& path) { return underAnyRoot(path); }
+
+// 検索の欄を、その検索をした時の条件に戻す（探さない）
+void restoreSearchUi(const App::SearchKept& kept) {
+    applyQueryToUi(kept.q);
+    if (!kept.vec.empty()) {  // 似た画像（インデックスに無い画像）
+        app.similarTo = 0;
+        app.similarVec = kept.vec;
+        app.similarLabel = kept.label;
+        SetWindowTextW(app.s.clip, app.similarLabel.c_str());  // EN_CHANGE が来ても同じ文字なので似た画像のまま
+    } else {
+        app.similarVec.clear();
+    }
+    KillTimer(app.hwnd, kSearchTimer);  // 欄を書き換えた時の「少し待って探す」を止める
+}
+
+// 「戻る」「進む」で前の（次の）検索の一覧に移った（v3.17）: その検索の結果と条件に戻す。重複・同一画像の一覧なら何もしない
+void ExplorerApp::ExplorerListShown(int id) {
+    const auto it = app.searchLists.find(id);
+    if (it == app.searchLists.end() || id == app.searchListId) return;
+    KillTimer(app.hwnd, kSearchTimer);
+    ++app.searchGen;  // 探している途中の結果は出さない
+    app.searchWantNew = false;
+    // 今の結果を履歴の方へ移して、その検索の結果を今のものにする
+    const auto cur = app.searchLists.find(app.searchListId);
+    if (cur != app.searchLists.end()) {
+        cur->second.ids = std::move(app.searchIds);
+        cur->second.paths = std::move(app.searchPaths);
+        cur->second.scores = std::move(app.searchScores);
+        cur->second.total = app.searchTotal;
+    }
+    App::SearchKept& kept = it->second;
+    app.searchIds = std::move(kept.ids);
+    app.searchPaths = std::move(kept.paths);
+    app.searchScores = std::move(kept.scores);
+    app.searchTotal = kept.total;
+    kept.ids.clear();
+    kept.paths.clear();
+    kept.scores.clear();
+    app.searchListId = id;
+    app.infoCache.clear();
+    restoreSearchUi(kept);
+    searchStatus(kept.status);
+}
+
+// もう戻れない一覧: 置いてあった検索の条件と結果を捨てる
+void ExplorerApp::ExplorerListDropped(int id) {
+    app.searchLists.erase(id);
+    if (id == app.searchListId) app.searchListId = 0;
+}
 
 std::wstring ExplorerApp::ExplorerPickFolder(const std::wstring& title, const std::wstring& start) {
     const auto picked = pickFolders(title.c_str(), start, false);

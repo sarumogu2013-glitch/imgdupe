@@ -102,6 +102,9 @@ class ExplorerHost {
   // kind 0: タグ（edit なら手動編集の形）、1: プロパティ（全部にある項目だけ。値が違えば「複数のプロパティ」）
   virtual void ExplorerRequestSummary(int kind, unsigned token, const std::vector<std::wstring>& paths, bool edit) = 0;
   virtual void ExplorerDeleted(const std::vector<std::wstring>& paths) { (void)paths; }  // ごみ箱に移した（DB から片付ける）
+  // 「戻る」「進む」で、番号 id の一覧（ShowList が返した番号）に移った（検索の結果なら、その時の条件などに戻す。v3.17）
+  virtual void ExplorerListShown(int id) { (void)id; }
+  virtual void ExplorerListDropped(int id) { (void)id; }  // 番号 id の一覧を捨てた（もう戻れない）
   // 移動した（古いパス → 新しいパス。ファイルかフォルダ）。DB のパスを書き換える（解析の結果は引き継ぐ。v3.16）
   virtual void ExplorerMoved(const std::vector<std::pair<std::wstring, std::wstring>>& moves) { (void)moves; }
   // path が監視フォルダのどれかの中（か、そのもの）か。ExplorerIsRoot は「そのもの」だけ
@@ -153,7 +156,10 @@ class Explorer {
   // 真ん中に画像の一覧（検索の結果）を出す。「戻る」で前のフォルダへ。
   // entries: 1 つずつの項目。2 枚以上の束は「まとまり」（重なった絵で出し、開くと中の画像の一覧）。
   // select: 選ぶもの（entries の番号。-1 なら先頭）
-  void ShowList(const std::wstring& title, std::vector<std::vector<std::wstring>> entries, int select = -1);
+  // how 0: 新しい一覧（今の場所を「戻る」の履歴に積む）、1: 今の一覧の中身を入れ替える（同じ検索の探し直し）、
+  // 2: 1 と同じで、スクロールもそのまま（更新）。一覧の番号を返す（出せなかったら 0）
+  int ShowList(const std::wstring& title, std::vector<std::vector<std::wstring>> entries, int select = -1, int how = 0);
+  int ListId() const;  // 今出している一覧の番号（一覧を出していなければ 0）
   // 下のステータスバーの文
   void SetSameStatus(const std::wstring& text);
   void SetProgress(const std::wstring& dir, const std::vector<ExplorerProgress>& progress);  // 詳細表示の進み具合
